@@ -1,4 +1,4 @@
-"""IDF pe tot setul curatat, subsetul de 19.000 de joburi pentru Recombee si setul de test.
+"""IDF pe tot setul curatat, subsetul de 18.000 de joburi pentru Recombee si setul de test.
 
 Scrie in data/: idf.json, subset_recombee.parquet, test_set.parquet.
 
@@ -19,7 +19,7 @@ import pandas as pd
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 
-SUBSET_SIZE = 19_000
+SUBSET_SIZE = 18_000
 # tarile din demo: Romania intra toata, din Germania luam o parte
 DEMO_COUNTRIES = {"Romania": None, "Germany": 1_500}
 TEST_PER_ROLE = 50
