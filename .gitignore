@@ -6,3 +6,4 @@ __pycache__/
 venv/
 data/*.csv
 data/*.parquet
+!data/skills_vocab.csv
