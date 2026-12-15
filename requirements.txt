@@ -6,3 +6,4 @@ huggingface_hub>=0.20
 python-dotenv>=1.0
 requests>=2.31
 pytest>=8
+streamlit>=1.36

@@ -21,7 +21,9 @@ from recombee_api_client.api_requests import (
     AddDetailView,
     AddPurchase,
     AddRating,
+    RecommendItemsToItem,
     RecommendItemsToUser,
+    SearchItems,
     SetUserValues,
 )
 
@@ -80,15 +82,15 @@ class RankedJob:
     item_id: str
     values: dict[str, Any]
     recombee_rank: int            # pozitia in lista Recombee (1 = primul)
-    local: dict[str, Any]         # rezultatul score_local
+    local: dict[str, Any] | None  # rezultatul score_local (None = fara profil, ex. anonim)
 
     @property
-    def score(self) -> float:
-        return float(self.local["score"])
+    def score(self) -> float | None:
+        return None if self.local is None else float(self.local["score"])
 
     @property
     def missing(self) -> list[str]:
-        return list(self.local.get("missing") or [])
+        return list((self.local or {}).get("missing") or [])
 
 
 @dataclass
@@ -121,9 +123,8 @@ def recommend(rc: JobMatchRecombee, user_id: str, profile: Mapping[str, Any],
     reql_filter = build_filter(profile)
     booster = build_booster(profile)
     response = rc.send(RecommendItemsToUser(
-        user_id, n_candidates,
-        filter=reql_filter, booster=booster,
-        return_properties=True, cascade_create=True,
+        user_id, n_candidates, return_properties=True, cascade_create=True,
+        **_optional(filter=reql_filter, booster=booster),
     ))
     recomms = response.get("recomms", [])
     return Recommendations(
@@ -134,6 +135,67 @@ def recommend(rc: JobMatchRecombee, user_id: str, profile: Mapping[str, Any],
         filter=reql_filter,
         booster=booster,
     )
+
+
+# --------------------------------------------------------------------------- #
+# Liste fara reordonare: joburi similare, cautare, populare (Etapa 4)
+# --------------------------------------------------------------------------- #
+def _optional(**kwargs: Any) -> dict[str, Any]:
+    """Doar parametrii cu valoare: un None trimis explicit ar ajunge ca null la Recombee."""
+    return {key: value for key, value in kwargs.items() if value is not None}
+
+
+def _in_order(response: dict, profile: Mapping[str, Any] | None, score_fn: ScoreFn | None,
+              scorer_name: str | None, reql_filter: str | None = None,
+              booster: str | None = None) -> Recommendations:
+    """Pastreaza ordinea Recombee; adauga scorul local doar daca avem profil."""
+    recomms = response.get("recomms", [])
+    jobs = [
+        RankedJob(rec["id"], rec.get("values") or {}, rank,
+                  score_fn(profile, rec.get("values") or {}) if profile and score_fn else None)
+        for rank, rec in enumerate(recomms, 1)
+    ]
+    return Recommendations(response.get("recommId"), jobs, len(recomms),
+                           scorer_name or "-", reql_filter, booster)
+
+
+def similar_jobs(rc: JobMatchRecombee, item_id: str, user_id: str,
+                 profile: Mapping[str, Any] | None = None, count: int = 5,
+                 score_fn: ScoreFn | None = None, scorer_name: str | None = None) -> Recommendations:
+    """'Joburi similare' de pe pagina unui job (RecommendItemsToItem).
+    Cu profil, se aplica si filtrul candidatului."""
+    reql_filter = build_filter(profile) if profile else None
+    response = rc.send(RecommendItemsToItem(
+        item_id, user_id, count, return_properties=True, cascade_create=True,
+        **_optional(filter=reql_filter),
+    ))
+    return _in_order(response, profile, score_fn, scorer_name, reql_filter)
+
+
+def search_jobs(rc: JobMatchRecombee, user_id: str, query: str,
+                profile: Mapping[str, Any] | None = None, use_filter: bool = True,
+                count: int = 20, score_fn: ScoreFn | None = None,
+                scorer_name: str | None = None) -> Recommendations:
+    """Cautare personalizata (SearchItems): rezultatele depind si de istoricul utilizatorului."""
+    reql_filter = build_filter(profile) if profile and use_filter else None
+    booster = build_booster(profile) if profile else None
+    response = rc.send(SearchItems(
+        user_id, query, count, return_properties=True, cascade_create=True,
+        **_optional(filter=reql_filter, booster=booster),
+    ))
+    return _in_order(response, profile, score_fn, scorer_name, reql_filter, booster)
+
+
+def popular_jobs(rc: JobMatchRecombee, user_id: str, country: str | None,
+                 count: int = 10) -> Recommendations:
+    """Pentru vizitatorul anonim: fara istoric, Recombee intoarce joburi populare.
+    Dupa cateva vizualizari, acelasi apel devine personalizat."""
+    reql_filter = build_filter({"country": country}) if country else None
+    response = rc.send(RecommendItemsToUser(
+        user_id, count, return_properties=True, cascade_create=True,
+        **_optional(filter=reql_filter),
+    ))
+    return _in_order(response, None, None, None, reql_filter)
 
 
 # --------------------------------------------------------------------------- #

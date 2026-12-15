@@ -21,9 +21,13 @@ recombee/            # partea Andrei: Recombee (schema, client, incarcare)
   recommender.py     # MVP: profil -> 200 candidati Recombee -> reordonare -> top 10; interactiuni
   fallback_scoring.py# scor local provizoriu (Jaccard) pana vine score_local de la Matei
   demo_mvp.py        # demo + verificare Etapa 3 pe Ana si Mihai
+app/                 # aplicatia demo (Streamlit)
+  streamlit_app.py   # cele 5 ecrane: profil, pentru tine, job, cautare, anonim
+  data.py            # roluri, vocabular de competente, tari, joburi noi
 tests/
   test_reql.py       # teste locale pentru filtru (fara Recombee)
   test_recommender.py# teste locale pentru reordonare, scor provizoriu, interactiuni
+  test_app_data.py   # teste locale pentru datele aplicatiei si listele Recombee
 requirements.txt
 .env.example         # model pentru .env (DB id, token, regiune)
 ```
@@ -213,6 +217,51 @@ ordonate alfabetic.
 
 Daca `scoring/` e un folder, trebuie sa aiba si `__init__.py`.
 
+### Etapa 4 (Andrei) - Aplicatia demo: gata partial (vezi "Ce lipseste")
+
+Aplicatia e facuta in Streamlit: `python3 -m streamlit run app/streamlit_app.py`.
+
+| Ecran | Ce face | Apeluri Recombee |
+|---|---|---|
+| **Profil** | chestionarul de cold start: rol (cele 10 categorii), 3-10 competente cu autocompletare, tara, remote, program, salariu minim; butonul "Vezi joburi" | `SetUserValues` |
+| **Pentru tine** | top 10 cu titlu, companie, locatie/remote, potrivire in procente, "Ai X din Y competente" | `RecommendItemsToUser` (200) + reordonare locala |
+| **Pagina jobului** | competentele cerute (lipsa cu rosu, "Iti lipsesc: ..."), butoanele Salveaza / Aplica / Imi place / Nu imi place, "Joburi similare" | `AddDetailView`, `AddBookmark`, `AddPurchase`, `AddRating`, `RecommendItemsToItem` |
+| **Cautare** | cautare personalizata, optional doar printre joburile care trec filtrul profilului | `SearchItems` |
+| **Vizitator anonim** | joburi populare si noi din tara aleasa; dupa 2 joburi deschise apar "Joburi similare cu ce ai vazut" | `RecommendItemsToUser` (fara profil); "Noi" vine din catalog, fara cereri |
+
+Detalii:
+- Din bara laterala se poate alege contul: utilizator nou sau profilurile demo `demo-ana` /
+  `demo-mihai` (precompletate).
+- Toate interactiunile se trimit cu `recommId`-ul listei din care a fost deschis jobul.
+  Dupa o interactiune, "Pentru tine" se recalculeaza la urmatoarea vizita.
+- `AddDetailView` se trimite o singura data per job deschis, iar listele sunt tinute in
+  sesiune, ca sa nu se consume cereri la fiecare click (Streamlit reruleaza scriptul).
+- Vocabularul de competente vine din `data/skills_vocab.csv` (Matei) daca exista; altfel din
+  competentele catalogului din Recombee; altfel dintr-o lista scrisa manual.
+- Catalogul e citit din Recombee o data pe ora (cache), pentru vocabular, tari si "Noi".
+- Bara laterala arata cereri Recombee consumate luna aceasta.
+
+**Rezultat:** drumul din "Gata cand" functioneaza in aplicatie: profil -> recomandari ->
+pagina jobului -> interactiune -> recomandari actualizate.
+
+#### Ce lipseste din Etapa 4
+
+- [ ] **Cautarea si vizitatorul anonim** nu au fost confirmate separat; s-a verificat drumul
+  principal. De parcurs: o cautare ("spark", "power bi") si 2 joburi deschise ca anonim.
+- [ ] **Vocabularul de competente nu e cel al lui Matei.** Autocompletarea foloseste
+  competentele din catalogul Recombee (brut, fara sinonime). Cand vine
+  `data/skills_vocab.csv`, e preluat automat.
+- [ ] **Scorul afisat e cel provizoriu** (Jaccard), pana vine `score_local` (vezi Etapa 3).
+- [ ] **Profilul unui utilizator nou traieste doar in sesiune.** In Recombee ramane salvat,
+  dar la reincarcarea paginii aplicatia creeaza alt utilizator. Pentru demo se folosesc
+  conturile `demo-ana` / `demo-mihai`. Evidenta locala a utilizatorilor (necesara si pentru
+  `n` din Etapa 5 si pentru stergerea GDPR) vine in Etapa 5.
+- [ ] **"Joburi similare" la anonim** folosesc `RecommendItemsToUser` pe istoricul
+  vizitatorului (toate joburile vazute), nu `RecommendItemsToItem` pe ultimul job; pe pagina
+  unui job se foloseste `RecommendItemsToItem`.
+- [ ] **Joburile cu care s-a interactionat dispar din recomandari** (vezi Etapa 3): ramane
+  de decis daca bookmark / view trebuie sa le pastreze in lista.
+
 ### Ce trebuie stiut pentru etapele urmatoare
 
 - **ID-ul joburilor** (important pentru Matei): `make_job_id` din `recombee/load_sample.py`
@@ -235,6 +284,7 @@ python3 -m recombee.load_catalog --raw 2000        # incarca subsetul brut (Etap
 python3 -m recombee.test_filters                   # testeaza filtrul pe Ana si Mihai
 python3 -m recombee.demo_mvp                       # top 10 reordonat pentru Ana si Mihai (Etapa 3)
 python3 -m recombee.demo_mvp --profile demo-ana --interact  # + interactiuni
+python3 -m streamlit run app/streamlit_app.py      # aplicatia demo (Etapa 4)
 python3 -m recombee.recombee_client                # consumul de cereri luna aceasta
 python3 -m pytest                                  # teste locale
 ```

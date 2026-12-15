@@ -199,6 +199,17 @@ class JobMatchRecombee:
             log.error("... si inca %d erori.", result.failed - 10)
         return result
 
+    def list_all(self, request_cls, page_size: int = 1_000, **kwargs) -> list:
+        """ListItems / ListUsers pe toate paginile (o cerere per pagina)."""
+        out: list = []
+        offset = 0
+        while True:
+            page = self.send(request_cls(count=page_size, offset=offset, **kwargs))
+            out.extend(page)
+            if len(page) < page_size:
+                return out
+            offset += page_size
+
 
 if __name__ == "__main__":
     # python3 -m recombee.recombee_client  -> arata consumul local pe luna curenta
