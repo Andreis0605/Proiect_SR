@@ -1,274 +1,167 @@
 # JobMatch - recomandare de joburi din domeniul datelor
 
-Proiect pentru cursul Sisteme de Recomandare.
-Echipa: Andrei Stan, Matei Dragusin.
+Proiect pentru cursul Sisteme de Recomandare. Echipa: Andrei Stan, Matei Dragusin.
 
-Sistemul recomanda joburi din setul `lukebarousse/data_jobs` (Hugging Face), combinand
-recomandarile Recombee cu un scor local pe competente.
+JobMatch recomanda joburi din zona de date (Data Analyst, Data Engineer, Data Scientist etc.).
+Candidatul isi spune rolul dorit, competentele si preferintele, iar aplicatia ii arata joburile
+potrivite, cu explicatie: "Ai 5 din 7 competente. Iti lipsesc: airflow, scala".
 
-## Structura
+## Cuprins
 
+1. [Tipul sistemului si arhitectura](#1-tipul-sistemului-si-arhitectura)
+2. [Datele](#2-datele)
+3. [Configuratia Recombee](#3-configuratia-recombee)
+4. [Scorul local](#4-scorul-local)
+5. [Scorul final cu alfa](#5-scorul-final-cu-alfa)
+6. [Modelul utilizatorului](#6-modelul-utilizatorului)
+7. [Aplicatia si flow-urile](#7-aplicatia-si-flow-urile)
+8. [Cold start si long tail](#8-cold-start-si-long-tail)
+9. [Evaluarea offline](#9-evaluarea-offline)
+10. [Instalare si rulare](#10-instalare-si-rulare)
+11. [Structura codului](#11-structura-codului)
+12. [Limite si pasi urmatori](#12-limite-si-pasi-urmatori)
+13. [Surse](#13-surse)
+
+## 1. Tipul sistemului si arhitectura
+
+Sistemul e **hibrid**:
+
+- **Recombee** (serviciu extern) invata din interactiuni (vizualizari, salvari, aplicari,
+  ratinguri): filtrare colaborativa si popularitate. El alege **candidatii**.
+- **Scorul local** (content-based) compara competentele candidatului cu cele ale jobului,
+  ponderate cu IDF. El **ordoneaza** candidatii.
+- Ponderea dintre cele doua (**alfa**) se muta de la scorul local spre Recombee pe masura ce
+  utilizatorul are mai multe interactiuni.
+
+```text
+profil (rol, competente, tara, remote, program, salariu)
+   |
+   v
+Recombee: RecommendItemsToUser(200 de candidati, filtru ReQL, booster ReQL)
+   |
+   v
+pentru fiecare candidat:
+   S_local    = score_local(profil, job)              # competente + titlu + atribute
+   S_recombee = pozitia in lista Recombee, in [0, 1]
+   scor       = alfa * S_local + (1 - alfa) * S_recombee + 0.05 * noutate
+   |
+   v
+top 10 -> aplicatie -> interactiuni (view / salvare / aplicare / like) -> Recombee
 ```
-recombee/            # partea Andrei: Recombee (schema, client, incarcare)
-  recombee_client.py # conexiune, loturi (Batch), reincercari, contor de cereri
-  setup_schema.py    # creeaza proprietatile itemilor si utilizatorilor
-  load_sample.py     # incarca un esantion brut de joburi si il citeste inapoi
-  clear_data.py      # sterge itemii si utilizatorii, pastreaza schema
-  load_catalog.py    # incarca catalogul (parquet de la Matei sau subset brut)
-  reql.py            # filtrul si boosterul ReQL + varianta lor in Python
-  profiles.py        # profilurile demo (Ana, Mihai)
-  test_filters.py    # verifica filtrul pe Ana si Mihai direct in Recombee
-  recommender.py     # MVP: profil -> 200 candidati Recombee -> reordonare -> top 10; interactiuni
-  fallback_scoring.py# scor local provizoriu (Jaccard) pana vine score_local de la Matei
-  demo_mvp.py        # demo + verificare Etapa 3 pe Ana si Mihai
-  user_store.py      # evidenta locala: profil + numarul de interactiuni (Etapa 5)
-  demo_stage5.py     # verificare Etapa 5: alfa, scor final, GDPR
-app/                 # aplicatia demo (Streamlit)
-  streamlit_app.py   # cele 5 ecrane: profil, pentru tine, job, cautare, anonim
-  data.py            # roluri, vocabular de competente, tari, joburi noi
-tests/
-  test_reql.py       # teste locale pentru filtru (fara Recombee)
-  test_recommender.py# teste locale pentru reordonare, scor provizoriu, interactiuni
-  test_app_data.py   # teste locale pentru datele aplicatiei si listele Recombee
-  test_stage5.py     # teste locale pentru alfa, scorul final, evidenta locala, GDPR
-requirements.txt
-.env.example         # model pentru .env (DB id, token, regiune)
+
+## 2. Datele
+
+**Sursa:** setul `lukebarousse/data_jobs` de pe Hugging Face: 785.741 de anunturi din 2023,
+pentru 10 roluri, cu titlu, companie, locatie, program, salariu si competente.
+
+### Curatarea (`pipeline/clean_data.py`)
+
+| | Inainte | Dupa |
+|---|---:|---:|
+| Anunturi | 785.741 | 607.499 |
+| Competente distincte | 252 | 232 |
+| Valori pentru program | 47 | 4 |
+| Cu salariu folosibil la filtrare | 22.003 | 24.696 |
+
+- **Duplicate:** acelasi titlu, companie si locatie; se pastreaza cel mai recent (178.241 eliminate).
+- **Competente:** text -> lista, litere mici, 14 sinonime unificate (`powerbi` -> `power bi`,
+  `golang` -> `go`), eliminate cele din mai putin de 5 anunturi. Fiecare are o categorie
+  (cloud, programming, databases, bi_analyst_tools...), din coloana `job_type_skills`, cu
+  cateva corectii manuale.
+- **Salariu:** cel orar devine anual (x 2080 h). Valorile din afara percentilelor 1-99
+  (34.341 - 255.000 USD) sunt marcate si nu se folosesc la filtrare.
+- **Program:** valorile combinate ("Full-time and Part-time") se impart in 4 valori standard:
+  Full-time, Part-time, Contractor, Internship.
+- **Remote:** locatia "Anywhere" inseamna remote.
+- **ID stabil:** `job-` + primele 16 caractere din `sha1("titlu|companie|locatie|data")`.
+
+**Cazuri particulare gasite in date:**
+
+- 21.781 de anunturi aveau tara "Sudan", dar locatii ca "Dallas, TX" sau "Texas": cautarea
+  autorului setului dupa "Sudan" a intors joburi din SUA. Le-am corectat in "United States".
+- Salariul lipseste la ~96% din joburi, asa ca filtrul pastreaza joburile fara salariu.
+- 117.037 de anunturi nu au competente (nu intra in catalog).
+
+### Catalogul din Recombee (`pipeline/build_subset.py`)
+
+Planul gratuit Recombee permite 20.000 de itemi pe toata organizatia, asa ca in Recombee sunt
+**18.000 de joburi**, alese astfel:
+
+- doar joburi cu competente si program;
+- toata Romania (2.747) si 1.500 din Germania, pentru scenariile din demo;
+- restul stratificat pe rol (proportional cu radical din numarul de joburi, ca rolurile mici
+  sa fie reprezentate: de la 3.500 Data Engineer la 704 Cloud Engineer) si pe tara (108 tari).
+
+Tot aici se calculeaza **IDF-ul** competentelor, pe toate cele 511.929 de joburi cu competente,
+si se pun deoparte **500 de joburi de test** (50 pe rol) pentru evaluare.
+
+## 3. Configuratia Recombee
+
+**Proprietati** (`recombee/setup_schema.py`):
+
+| Job (item) | Tip | | Utilizator | Tip |
+|---|---|---|---|---|
+| `title`, `title_short`, `company`, `country` | string | | `target_role`, `country` | string |
+| `remote`, `has_skills` | boolean | | `accepts_remote`, `is_synthetic` | boolean |
+| `schedule`, `skills` | set | | `schedule`, `skills` | set |
+| `salary_year` | double | | `min_salary` | double |
+| `posted_at` | timestamp | | | |
+
+**Filtrul ReQL** (`recombee/reql.py`), construit din profil. Un job trece daca e in tara
+candidatului sau e remote si candidatul accepta remote, are programul ales si salariul e cel
+putin cel minim sau lipseste. Exemplu pentru Ana:
+
+```text
+('country' == "Romania" or 'remote' == true) and ("Full-time" in 'schedule')
+  and ('salary_year' == null or 'salary_year' >= 30000.0)
 ```
 
-Urmeaza, conform planului: `data/`, `scoring/`, `app/`, `eval/`.
+**Boosterul ReQL:** rolul dorit primeste dublu: `if 'title_short' == "Data Analyst" then 2 else 1`.
 
-## Instalare
+**Interactiunile** se trimit cu `recommId`-ul listei din care a venit actiunea:
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env    # apoi pune tokenul privat Recombee in .env
-```
-
-`.env` contine tokenul si NU se pune in git (e in `.gitignore`).
-Tokenul se trimite intre noi pe un canal privat, nu prin repository.
-
-Toate comenzile se ruleaza din radacina proiectului, cu mediul `.venv` activat.
-
-## Ce am facut pana acum
-
-### Etapa 1 (Andrei) - Pregatirea Recombee: gata
-
-- Baza de date Recombee: `andrei-stan-test-org-dev`, regiunea `EU_WEST`.
-  (In plan apare `jobmatch-db`; codul citeste ID-ul din `.env`, deci nu conteaza.)
-- Schema creata si verificata cu `python3 -m recombee.setup_schema`:
-
-  | Itemi (joburi) | Tip | | Utilizatori | Tip |
-  |---|---|---|---|---|
-  | `title` | string | | `target_role` | string |
-  | `title_short` | string | | `skills` | set |
-  | `company` | string | | `country` | string |
-  | `country` | string | | `accepts_remote` | boolean |
-  | `remote` | boolean | | `schedule` | set |
-  | `schedule` | set | | `min_salary` | double |
-  | `salary_year` | double (poate lipsi) | | `is_synthetic` | boolean |
-  | `skills` | set | | | |
-  | `has_skills` | boolean | | | |
-  | `posted_at` | timestamp | | | |
-
-- Clientul `recombee_client.py`:
-  - citeste `RECOMBEE_DB_ID`, `RECOMBEE_PRIVATE_TOKEN`, `RECOMBEE_REGION` din `.env`;
-  - trimite cererile in loturi (`send_batch`, implicit cate 1.000, maxim 10.000);
-  - reincearca cu backoff exponential la timeout, 429 si 5xx;
-  - numara cererile pe luna in `.recombee_usage.json` (local, nu e in git) si avertizeaza
-    la 80% din limita de 100.000. Numaratoarea e prudenta: fiecare cerere dintr-un lot si
-    fiecare reincercare conteaza separat.
-- Test pe un esantion brut de 300 de joburi (`python3 -m recombee.load_sample --n 300`):
-  - 300 de joburi valide, 265 cu competente, doar 13 cu salariu;
-  - incarcate cu `SetItemValues(cascade_create=True)`, citite inapoi si comparate: OK;
-  - un utilizator de test, `test-user-ana` (`is_synthetic = true`), scris si citit inapoi: OK.
-- Datele de test au fost sterse cu `python3 -m recombee.clear_data`; baza a ramas goala, cu schema.
-
-### Etapa 2 (Andrei) - Catalog, filtre si boostere: gata partial (vezi "Ce lipseste")
-
-Setul curatat de la Matei nu e gata, asa ca lucram pe un subset brut ales dupa aceleasi
-reguli: doar joburi cu competente, toate rolurile reprezentate, plus joburi din tarile
-din demo (Romania, Germania).
-
-- `load_catalog.py` incarca joburile cu `SetItemValues(cascade_create=True)`, in loturi,
-  si refuza mai mult de 20.000 de joburi.
-  - acum: `python3 -m recombee.load_catalog --raw 2000`
-  - cand vine subsetul: `python3 -m recombee.load_catalog --parquet data/subset_recombee.parquet`
-- **Filtrul ReQL** (`reql.build_filter`) e construit din profil. Un job trece daca:
-  - e in tara candidatului **sau** e remote si candidatul accepta remote;
-  - are cel putin unul dintre programele alese;
-  - salariul e cel putin cel minim **sau** lipseste.
-
-  Exemplu pentru Ana:
-  ```
-  ('country' == "Romania" or 'remote' == true) and ("Full-time" in 'schedule')
-    and ('salary_year' == null or 'salary_year' >= 30000.0)
-  ```
-- **Boosterul** (`reql.build_booster`): `if 'title_short' == "Data Analyst" then 2 else 1`.
-- **Verificare:**
-  - `python3 -m pytest` ruleaza testele locale ale filtrului, fara cereri Recombee;
-  - `python3 -m recombee.test_filters` compara, pentru Ana si Mihai, joburile care trec
-    filtrul in Recombee cu cele calculate in Python (trebuie sa fie identice), apoi cere
-    top 10 cu `RecommendItemsToUser` (filter + booster).
-- **Consumul:** `python3 -m recombee.recombee_client` arata cate cereri s-au facut luna
-  aceasta (contorul local; cifra oficiala e in Recombee Admin UI).
-
-Rezultat: subsetul brut e incarcat in Recombee, iar `test_filters` da **IDENTIC** pentru
-Ana si Mihai (Recombee si Python selecteaza exact aceleasi joburi).
-
-#### Ce lipseste din Etapa 2 (de facut cand vin datele / informatiile)
-
-- [x] **Catalogul curatat e incarcat** (rezolvat in Etapa 5): in Recombee e
-  `subset_recombee.parquet` de la Matei (18.000 de joburi, dintre care 2.747 in Romania si
-  1.499 in Germania), plus persona si interactiunile sintetice.
-  De rerulat pe el: `python3 -m recombee.test_filters`.
-- [ ] **Profilurile Ana si Mihai sunt provizorii.** Valorile din `recombee/profiles.py` nu
-  sunt luate din slide-ul de cazuri concrete; trebuie aliniate si testul rerulat.
-- [x] **Salariile aberante sunt excluse din filtru** (rezolvat de Matei): valorile din afara
-  percentilelor 1-99 sunt marcate (`salary_outlier`) si au `salary_year` = NaN, deci filtrul
-  le trateaza ca "fara salariu".
-- [ ] **Consumul e urmarit doar local, pe fiecare calculator.** Contorul din
-  `.recombee_usage.json` nu include cererile facute de Matei (incarcarea a 18.000 de joburi,
-  300 de persona si 4.274 de interactiuni sintetice = 22.574 de cereri, plus evaluarea),
-  desi limita de 100.000 e pe baza de date.
-  Cifra reala trebuie verificata in Recombee Admin UI.
-- [x] **Top 10 relevant** (rezolvat in Etapele 3 si 5): reordonare dupa scorul local, apoi
-  combinare cu alfa; Recombee are acum si interactiunile sintetice.
-
-#### Contractul pentru `subset_recombee.parquet` (pentru Matei)
-
-O coloana `item_id` (ID-ul jobului, vezi formula de mai jos) si cate o coloana pentru
-fiecare proprietate din schema:
-
-| Coloana | Tip in parquet |
+| Actiune in aplicatie | Apel Recombee |
 |---|---|
-| `item_id` | string, unic |
-| `title`, `title_short`, `company`, `country` | string |
-| `remote`, `has_skills` | bool |
-| `schedule`, `skills` | lista de string-uri (`schedule` doar valori standard) |
-| `salary_year` | float, NaN daca lipseste sau e in afara percentilelor 1-99 |
-| `posted_at` | datetime UTC (sau unix in secunde) |
+| deschide jobul | `AddDetailView` |
+| Salveaza | `AddBookmark` |
+| Aplica | `AddPurchase` |
+| Imi place / Nu imi place | `AddRating` (+1 / -1) |
 
-### Etapa 3 (Andrei) - MVP: Recombee alege, noi reordonam: gata partial (vezi "Ce lipseste")
+Alte apeluri: `RecommendItemsToItem` (joburi similare), `SearchItems` (cautare personalizata),
+`DeleteUser` (stergerea profilului).
 
-Flux (`recombee/recommender.py`):
+## 4. Scorul local
 
-1. `save_profile` salveaza profilul cu `SetUserValues`.
-2. `recommend` cere 200 de candidati cu
-   `RecommendItemsToUser(user, 200, filter, booster, return_properties=True)`,
-   calculeaza `score_local(profil, job)` pentru fiecare si pastreaza primii 10.
-   La scor egal ramane ordinea Recombee (deci si efectul boosterului).
-3. `log_interaction` trimite actiunile din aplicatie, cu `recommId`-ul recomandarii:
+`scoring/scoring.py`, functia `score_local(profil, job)`:
 
-   | Actiune | Apel Recombee |
-   |---|---|
-   | `view` (deschide detaliile) | `AddDetailView` |
-   | `bookmark` (salveaza) | `AddBookmark` |
-   | `apply` (aplica) | `AddPurchase` |
-   | `like` / `dislike` | `AddRating` (+1 / -1) |
+```text
+S_local    = 0.65 * S_skill + 0.25 * S_titlu + 0.10 * S_atribute
 
-**Scorul local:** daca exista `scoring/scoring.py` (Matei), se foloseste automat. Pana
-atunci se foloseste `recombee/fallback_scoring.py`: Jaccard simplu, competentele lipsa
-ordonate alfabetic.
+S_skill    = F1(acoperire, relevanta)
+  acoperire = suma IDF a competentelor comune / suma IDF a competentelor cerute de job
+  relevanta = suma IDF a competentelor comune / suma IDF a competentelor candidatului
+S_titlu    = 1 daca rolul jobului e cel dorit, altfel cel mult 0.8 dupa cuvintele comune
+S_atribute = media a 3 verificari: tara sau remote, program, salariu (0.5 daca lipseste)
 
-**Verificare:**
-- `python3 -m pytest` ruleaza testele locale;
-- `python3 -m recombee.demo_mvp` afiseaza top 10 pentru Ana si Mihai, cu "Ai X din Y" si
-  competentele lipsa, si verifica conditia "Gata cand";
-- `python3 -m recombee.demo_mvp --profile demo-ana --interact` trimite cateva interactiuni
-  si cere din nou recomandarile.
-
-**Rezultat** (`demo_mvp`, cu scorul provizoriu):
-
-- Ana si Mihai primesc cate 10 joburi reordonate, fiecare cu "Ai X din Y" si competentele
-  lipsa; toate trec filtrul. Verificarea "Gata cand" da OK pentru amandoi.
-- Reordonarea conteaza: 8 din 10 (Ana) si 9 din 10 (Mihai) joburi din top nu erau in
-  primele 10 ale Recombee (ex. primul job al Anei era pe locul 46 la Recombee).
-- Dupa 6 interactiuni ale Anei (view, bookmark, apply, like, dislike), toate trimise cu
-  `recommId`, top-ul s-a schimbat: 6 joburi au iesit, 6 au intrat. Joburile cu care a
-  interactionat nu mai apar, iar alte joburi au urcat in lista Recombee (ex. de pe 65 pe 4).
-
-#### Ce lipseste din Etapa 3
-
-- [x] **`score_local`-ul real e folosit** (rezolvat de Matei): `scoring/scoring.py` exista,
-  iar `get_scorer` il alege automat in locul scorului provizoriu. Include `S_titlu`.
-- [x] **Competentele lipsa sunt ordonate dupa IDF** (in `score_local` al lui Matei).
-- [ ] **De verificat in documentatia Recombee:** de ce joburile cu care s-a interactionat
-  dispar din recomandari. Pentru dislike si apply e comportamentul dorit; pentru
-  bookmark si view trebuie decis daca vrem sa ramana in lista.
-- [ ] **Duplicate partiale in catalog:** Matei elimina duplicatele dupa titlu, companie si
-  locatie. In subset raman insa 300 de joburi cu acelasi titlu si aceeasi companie in aceeasi
-  tara, diferind doar orasul (ex. acelasi post in doua orase). De decis daca le pastram.
-- [ ] **Profilurile Ana si Mihai sunt tot provizorii** (vezi Etapa 2).
-
-#### Contractul pentru `score_local` (pentru Matei)
-
-`scoring/scoring.py` trebuie sa expuna `score_local(profil: dict, job: dict) -> dict`:
-
-- `profil`: `target_role`, `skills`, `country`, `accepts_remote`, `schedule`, `min_salary`;
-- `job`: proprietatile itemului asa cum vin din Recombee (`title`, `title_short`, `skills`, ...);
-- rezultat:
-
-  | Cheie | Tip | Ce e |
-  |---|---|---|
-  | `score` | float in [0, 1] | `S_local` |
-  | `matched` | int | competente comune ("Ai X ...") |
-  | `total` | int | competente cerute de job ("... din Y") |
-  | `missing` | list[str] | competente lipsa, ordonate dupa IDF |
-  | `no_skills` | bool | jobul nu are competente (potrivit doar dupa titlu) |
-
-Daca `scoring/` e un folder, trebuie sa aiba si `__init__.py`.
-
-### Etapa 4 (Andrei) - Aplicatia demo: gata partial (vezi "Ce lipseste")
-
-Aplicatia e facuta in Streamlit: `python3 -m streamlit run app/streamlit_app.py`.
-
-| Ecran | Ce face | Apeluri Recombee |
-|---|---|---|
-| **Profil** | chestionarul de cold start: rol (cele 10 categorii), 3-10 competente cu autocompletare, tara, remote, program, salariu minim; butonul "Vezi joburi" | `SetUserValues` |
-| **Pentru tine** | top 10 cu titlu, companie, locatie/remote, potrivire in procente, "Ai X din Y competente" | `RecommendItemsToUser` (200) + reordonare locala |
-| **Pagina jobului** | competentele cerute (lipsa cu rosu, "Iti lipsesc: ..."), butoanele Salveaza / Aplica / Imi place / Nu imi place, "Joburi similare" | `AddDetailView`, `AddBookmark`, `AddPurchase`, `AddRating`, `RecommendItemsToItem` |
-| **Cautare** | cautare personalizata, optional doar printre joburile care trec filtrul profilului | `SearchItems` |
-| **Vizitator anonim** | joburi populare si noi din tara aleasa; dupa 2 joburi deschise apar "Joburi similare cu ce ai vazut" | `RecommendItemsToUser` (fara profil); "Noi" vine din catalog, fara cereri |
-
-Detalii:
-- Din bara laterala se poate alege contul: utilizator nou sau profilurile demo `demo-ana` /
-  `demo-mihai` (precompletate).
-- Toate interactiunile se trimit cu `recommId`-ul listei din care a fost deschis jobul.
-  Dupa o interactiune, "Pentru tine" se recalculeaza la urmatoarea vizita.
-- `AddDetailView` se trimite o singura data per job deschis, iar listele sunt tinute in
-  sesiune, ca sa nu se consume cereri la fiecare click (Streamlit reruleaza scriptul).
-- Vocabularul de competente vine din `data/skills_vocab.csv` (Matei) daca exista; altfel din
-  competentele catalogului din Recombee; altfel dintr-o lista scrisa manual.
-- Catalogul e citit din Recombee o data pe ora (cache), pentru vocabular, tari si "Noi".
-- Bara laterala arata cereri Recombee consumate luna aceasta.
-
-**Rezultat:** drumul din "Gata cand" functioneaza in aplicatie: profil -> recomandari ->
-pagina jobului -> interactiune -> recomandari actualizate.
-
-#### Ce lipseste din Etapa 4
-
-- [ ] **Cautarea si vizitatorul anonim** nu au fost confirmate separat; s-a verificat drumul
-  principal. De parcurs: o cautare ("spark", "power bi") si 2 joburi deschise ca anonim.
-- [x] **Vocabularul de competente e cel al lui Matei:** `data/skills_vocab.csv` exista si
-  e preluat automat (coloana `skill`).
-- [x] **Scorul afisat e `score_local` al lui Matei** (vezi Etapa 3).
-- [x] **Profilul unui utilizator nou ramane salvat** (rezolvat in Etapa 5): evidenta locala
-  (`.jobmatch_users.json`) il pastreaza, iar contul apare in lista din bara laterala.
-- [ ] **"Joburi similare" la anonim** folosesc `RecommendItemsToUser` pe istoricul
-  vizitatorului (toate joburile vazute), nu `RecommendItemsToItem` pe ultimul job; pe pagina
-  unui job se foloseste `RecommendItemsToItem`.
-- [ ] **Joburile cu care s-a interactionat dispar din recomandari** (vezi Etapa 3): ramane
-  de decis daca bookmark / view trebuie sa le pastreze in lista.
-
-### Etapa 5 (Andrei) - Versiunea finala cu alfa: in lucru
-
-**Scorul final** (`recombee/recommender.py`, functia `recommend`):
-
+idf(s)     = log(N / numarul de joburi care cer s)
 ```
-scor  = alfa * S_local + (1 - alfa) * S_recombee + 0.05 * noutate
-alfa  = 1 / (1 + n / 10)        n = numarul de interactiuni ale utilizatorului
+
+- **IDF:** competentele rare conteaza mai mult. sql are 0.57 (o cer aproape toate joburile),
+  airflow 2.74. Exemplu: Ana are sql, python, tableau; jobul cere si airflow. Numarat simplu
+  are 75% din competente, ponderat cu IDF doar 51%, pentru ca ii lipseste tocmai cea rara.
+- **De ce F1:** cu doar acoperirea, un job care cere doar python si sql are 100% pentru oricine.
+  F1 cere ca jobul sa foloseasca si competentele candidatului.
+- Intoarce si `matched` / `total` ("Ai X din Y"), competentele lipsa ordonate dupa IDF si
+  componentele scorului, afisate in aplicatie la "Cum s-a calculat potrivirea".
+- Joburile fara competente se potrivesc doar dupa titlu si atribute.
+
+## 5. Scorul final cu alfa
+
+`recombee/recommender.py`, functia `recommend`:
+
+```text
+scor = alfa * S_local + (1 - alfa) * S_recombee + 0.05 * noutate
+alfa = 1 / (1 + n / 10)        n = numarul de interactiuni ale utilizatorului
 ```
 
 | n | alfa | Ce conteaza |
@@ -277,59 +170,204 @@ alfa  = 1 / (1 + n / 10)        n = numarul de interactiuni ale utilizatorului
 | 10 | 0.50 | jumatate profil, jumatate Recombee |
 | 30 | 0.25 | mai ales Recombee, care a invatat din interactiuni |
 
-- **`S_recombee`:** Recombee nu intoarce scoruri, doar ordinea. Folosim pozitia normalizata
-  min-max pe cei 200 de candidati (primul = 1, ultimul = 0). E aceeasi formula ca in
-  evaluarea lui Matei (`eval/evaluate.py`, metoda "hybrid").
-- **Boostul de noutate:** cel mult +0.05; 1 pentru cel mai nou job dintre candidati, scade
-  liniar la 0 in 30 de zile. Referinta e cel mai nou candidat, nu data de azi, pentru ca
-  datele sunt din 2023 (fata de azi toate ar fi "vechi").
-- **Evidenta lui `n`:** `recombee/user_store.py` tine local, in `.jobmatch_users.json`
-  (nu e in git), profilul si `n` pentru fiecare utilizator. Fiecare interactiune din
-  aplicatie creste `n`. Pentru un utilizator care nu e inca in evidenta (ex. o persona
-  sintetica), `n` se numara o data din Recombee (vizualizari + salvari + aplicari + ratinguri).
-- **Stergerea profilului (GDPR):** in aplicatie, pe pagina Profil, "Sterge profilul meu".
-  Sterge utilizatorul si interactiunile lui din Recombee (`DeleteUser`) si intrarea din
-  evidenta locala. CV-ul nu e salvat niciodata; din profil se pastreaza doar rolul,
-  competentele, tara, remote, programul si salariul minim (orice alt camp e ignorat).
-- **Pentru Matei:** `get_recombee_scores(user_id, profile)` intoarce
-  `{item_id: S_recombee}` pentru cei 200 de candidati (o cerere Recombee).
-- In aplicatie, "Pentru tine" alege cele 10 joburi dupa scorul final, apoi le afiseaza
-  ordonate dupa "Potrivire" (`S_local`, procentul vizibil).
-- Pe pagina jobului, "Cum s-a calculat potrivirea" arata componentele lui `S_local`
-  (competente, titlu, atribute, cu ponderi si contributii; acoperire si relevanta pentru
-  competente) si, pentru joburile din "Pentru tine", calculul scorului final cu alfa.
-  Bara laterala arata `n` si `alfa`.
+- **S_recombee:** Recombee nu intoarce scoruri, doar ordinea, asa ca folosim pozitia
+  normalizata pe cei 200 de candidati (primul = 1, ultimul = 0).
+- **Noutate:** 1 pentru cel mai nou job dintre candidati, scade liniar la 0 in 30 de zile.
+  Referinta e cel mai nou candidat, pentru ca datele sunt din 2023.
+- Cele 10 joburi sunt alese dupa scorul final si afisate dupa potrivirea cu profilul.
 
-**Verificare:**
-- `python3 -m pytest` (teste noi in `tests/test_stage5.py`: alfa, formula, noutate,
-  evidenta locala, stergere);
-- `python3 -m recombee.demo_stage5`: alfa pentru n = 0 / 10 / 30, top-ul Anei pentru fiecare
-  pe aceiasi candidati, `get_recombee_scores` si stergerea unui utilizator temporar (~15 cereri).
+## 6. Modelul utilizatorului
 
-### Ce trebuie stiut pentru etapele urmatoare
+| Ce colectam | Unde | La ce folosim |
+|---|---|---|
+| rolul dorit, competentele (3-10), tara, remote, program, salariul minim | Recombee (proprietati ale utilizatorului) si evidenta locala | filtru, booster, scorul local |
+| interactiunile (vizualizari, salvari, aplicari, like / dislike) | Recombee | modelul Recombee (colaborativ, populare) |
+| n = numarul de interactiuni | evidenta locala (`.jobmatch_users.json`, nu e in git) | alfa |
 
-- **ID-ul joburilor** (important pentru Matei): `make_job_id` din `recombee/load_sample.py`
-  face `job-` + primele 16 caractere din `sha1("titlu|companie|locatie|data")`, cu fiecare
-  camp `strip().lower()`. Curatarea datelor trebuie sa foloseasca exact aceeasi formula,
-  altfel ID-urile nu se potrivesc.
-- **Salariul lipseste la majoritatea joburilor** (13 din 300 in esantion), deci filtrul din
-  Etapa 2 trebuie sa pastreze joburile fara salariu.
-- **`clear_data.py` sterge TOT** (toate joburile si toti utilizatorii), nu doar datele de test.
-  Dupa ce se incarca subsetul curatat si persona sintetice, se foloseste cu grija.
+- **Nu salvam CV-ul**, doar competentele. Orice alt camp din profil e ignorat.
+- **Stergerea profilului (GDPR):** pe pagina Profil, "Sterge profilul meu" sterge utilizatorul si
+  interactiunile lui din Recombee (`DeleteUser`) si intrarea din evidenta locala.
+- Utilizatorii sintetici au `is_synthetic = true`, ca sa se poata deosebi de cei reali.
 
-## Comenzi utile
+## 7. Aplicatia si flow-urile
+
+Aplicatia e facuta in Streamlit (`app/streamlit_app.py`) si are 5 ecrane:
+
+| Ecran | Ce face | Apeluri Recombee |
+|---|---|---|
+| **Profil** | chestionarul: rol, competente (cu autocompletare din vocabular), tara, remote, program, salariu; stergerea profilului | `SetUserValues`, `DeleteUser` |
+| **Pentru tine** | top 10 cu potrivirea in procente si "Ai X din Y competente" | `RecommendItemsToUser` (200) + scorul final |
+| **Pagina jobului** | competentele (lipsa cu rosu), "Cum s-a calculat potrivirea", Salveaza / Aplica / Imi place / Nu imi place, joburi similare | interactiunile, `RecommendItemsToItem` |
+| **Cautare** | cautare personalizata, optional doar printre joburile care trec filtrul | `SearchItems` |
+| **Vizitator anonim** | joburi populare si noi din tara aleasa; dupa 2 joburi deschise, joburi similare | `RecommendItemsToUser` |
+
+Din bara laterala se alege contul (utilizator nou, `demo-ana`, `demo-mihai` sau un utilizator
+salvat); tot acolo se vad `n` si `alfa`.
+
+**Flow-uri pregatite:**
+
+1. **Ana** (Data Analyst; sql, excel, python, tableau, power bi; Romania, accepta remote):
+   primeste joburi Data Analyst din Romania si remote. Deschide, salveaza, aplica; `n` creste,
+   alfa scade, iar recomandarile se schimba.
+2. **Mihai** (Data Engineer; python, sql, spark, aws, airflow, kafka; Germania, fara remote,
+   salariu minim 60.000): filtru strict pe tara. Ordonarea conteaza: 8-9 din cele 10 joburi
+   din top nu erau in primele 10 ale Recombee, ci veneau de pe locuri ca 60 sau 110, urcate de
+   scorul local pentru ca folosesc mai multe din competentele lui.
+3. **Vizitator anonim** (cold start): fara profil vede joburile populare din tara aleasa; dupa
+   ce deschide 2 joburi, primeste joburi similare.
+
+`python3 -m recombee.demo_mvp` si `python3 -m recombee.demo_stage5` arata aceleasi lucruri
+in terminal (top 10 pentru Ana si Mihai, top-ul Anei pentru n = 0 / 10 / 30, stergerea).
+
+## 8. Cold start si long tail
+
+| Situatie | Ce facem |
+|---|---|
+| **Vizitator fara cont** | joburi populare din tara lui; dupa cateva vizualizari, Recombee personalizeaza |
+| **Utilizator nou** (n = 0) | alfa = 1: conteaza doar profilul, pentru ca Recombee nu stie nimic despre el |
+| **Profil cu putine competente** | `complete_profile` (`scoring/cold_start.py`) adauga pana la 5 competentele tipice rolului, cu prioritate cele din aceleasi categorii (ex. Data Analyst cu excel -> + sql, tableau, power bi, python) |
+| **Sistem nou, fara utilizatori** | 300 de persona sintetice cu 4.274 de interactiuni, incarcate in Recombee |
+
+**Persona si interactiunile sintetice** (`pipeline/synthetic.py`): rolul, tara si competentele
+urmeaza distributia din date; interactiunile sunt mai probabile la joburile cu scor local mare
+(vizualizare -> salvare -> aplicare). Joburile de test nu primesc interactiuni. Fiind generate
+din scorul nostru, nu dovedesc singure ca sistemul merge: rostul lor e ca Recombee sa nu
+porneasca de la zero.
+
+**Long tail:** joburile fara interactiuni (86% din catalog). Pentru utilizatorii noi, Recombee
+recomanda aproape numai joburi populare (91% din recomandari, vezi evaluarea). Scorul pe
+competente, cu IDF, aduce si joburile de nisa: acopera de 4 ori mai mult din catalog.
+
+## 9. Evaluarea offline
+
+`eval/evaluate.py`. Pentru fiecare dintre cele 500 de joburi de test se face un profil din
+competentele lui (scoase 20-40%, adaugate 1-2) si se verifica daca jobul apare in top 10.
+
+| Metoda | HR@10 | MRR@10 | NDCG@10 | Acoperire catalog | Din coada lunga |
+|---|---:|---:|---:|---:|---:|
+| Cele mai noi din tara | 0.030 | 0.008 | 0.013 | 3.3% | 84.7% |
+| Doar filtrul pe rol | 0.244 | 0.082 | 0.119 | 9.6% | 77.6% |
+| Jaccard simplu | 0.740 | 0.543 | 0.590 | 21.1% | 73.7% |
+| **S_local** | **0.864** | **0.707** | **0.745** | 21.1% | 73.3% |
+| Recombee singur | 0.068 | 0.025 | 0.035 | 4.6% | 9.1% |
+| Recombee + S_local (alfa = 1) | 0.340 | 0.303 | 0.312 | 12.9% | 30.1% |
+| Hibrid cu alfa = 0.5 | 0.298 | 0.236 | 0.251 | 9.1% | 17.5% |
+
+- IDF-ul si titlul ajuta: S_local bate Jaccard-ul simplu (0.86 fata de 0.74 la HR@10).
+- Pentru utilizatori noi, alfa = 1 e cea mai buna alegere; cu mai multa pondere pe Recombee
+  rezultatul scade (0.34 la alfa = 1, 0.18 la alfa = 0.25), ceea ce sustine formula lui alfa.
+- Jobul cautat e printre cei 200 de candidati Recombee doar in 34.6% din cazuri, iar sistemul
+  ajunge la 34.0%: limita e la candidati, nu la ordonare.
+- Rolurile specializate (Software, ML, Cloud Engineer) au HR@10 peste 0.9; cele generale
+  (Data Analyst, Data Scientist) in jur de 0.67, pentru ca multe joburi cer aceleasi competente.
+
+Evaluarea favorizeaza metodele pe competente (profilul de test e facut din competentele
+jobului) si nu poate masura cat ajuta Recombee dupa ce utilizatorul are istoric.
+
+## 10. Instalare si rulare
 
 ```bash
-python3 -m recombee.setup_schema                   # creeaza / verifica schema
-python3 -m recombee.load_sample --dry-run --n 300  # arata ce s-ar trimite, fara Recombee
-python3 -m recombee.load_sample --n 300            # incarca esantionul si il verifica
-python3 -m recombee.clear_data                     # goleste baza, pastreaza schema
-python3 -m recombee.load_catalog --raw 2000        # incarca subsetul brut (Etapa 2)
-python3 -m recombee.test_filters                   # testeaza filtrul pe Ana si Mihai
-python3 -m recombee.demo_mvp                       # top 10 reordonat pentru Ana si Mihai (Etapa 3)
-python3 -m recombee.demo_mvp --profile demo-ana --interact  # + interactiuni
-python3 -m streamlit run app/streamlit_app.py      # aplicatia demo (Etapa 4)
-python3 -m recombee.demo_stage5                    # verificare alfa + GDPR (Etapa 5)
-python3 -m recombee.recombee_client                # consumul de cereri luna aceasta
-python3 -m pytest                                  # teste locale
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env    # apoi completeaza RECOMBEE_PRIVATE_TOKEN
 ```
+
+`.env` contine tokenul privat Recombee si nu se pune in git. Toate comenzile se ruleaza din
+radacina proiectului.
+
+**Aplicatia** (baza Recombee e deja populata):
+
+```bash
+python3 -m streamlit run app/streamlit_app.py
+```
+
+**Testele** (fara Recombee):
+
+```bash
+python3 -m pytest
+```
+
+**Pipeline-ul de date** (fisierele generate sunt deja in `data/`, deci nu e nevoie de el ca sa
+mearga aplicatia):
+
+```bash
+python3 -m pipeline.clean_data --csv data_jobs.csv   # curatarea (~1 min)
+python3 -m pipeline.build_subset                     # IDF, cele 18.000 de joburi, setul de test
+python3 -m pipeline.synthetic                        # persona si interactiuni sintetice
+python3 -m eval.evaluate --cached                    # evaluarea, cu raspunsurile Recombee salvate
+```
+
+**O baza Recombee noua** (dupa ce se pune noul DB id in `.env`):
+
+```bash
+python3 -m recombee.setup_schema                                    # proprietatile
+python3 -m recombee.load_catalog --parquet data/subset_recombee.parquet
+python3 -m pipeline.synthetic --upload                              # o singura data
+```
+
+**Verificari** (fac cateva cereri Recombee):
+
+```bash
+python3 -m recombee.test_filters    # filtrul din Recombee = filtrul din Python, pentru Ana si Mihai
+python3 -m recombee.demo_mvp        # top 10 pentru Ana si Mihai
+python3 -m recombee.demo_stage5     # alfa, get_recombee_scores, stergerea unui utilizator
+python3 -m recombee.recombee_client # cererile facute luna aceasta de pe acest calculator
+```
+
+Atentie: limita de 20.000 de itemi e pe toata organizatia Recombee; `recombee.clear_data`
+sterge toate joburile si toti utilizatorii.
+
+## 11. Structura codului
+
+```text
+pipeline/                 # datele
+  clean_data.py           # curatarea setului
+  skills.py               # sinonime si categorii pentru competente
+  build_subset.py         # IDF, cele 18.000 de joburi, setul de test
+  synthetic.py            # competentele tipice pe rol, persona si interactiuni sintetice
+scoring/
+  scoring.py              # score_local
+  cold_start.py           # complete_profile
+recombee/
+  recombee_client.py      # conexiune, loturi, reincercari, contor de cereri
+  setup_schema.py         # proprietatile itemilor si utilizatorilor
+  load_catalog.py         # incarcarea catalogului
+  reql.py                 # filtrul si boosterul ReQL + varianta lor in Python
+  recommender.py          # recomandarea, scorul final cu alfa, interactiunile, stergerea
+  user_store.py           # evidenta locala: profil si n
+  profiles.py             # profilurile demo (Ana, Mihai)
+  fallback_scoring.py     # Jaccard simplu, daca scoring/ lipseste
+  load_sample.py, clear_data.py, test_filters.py, demo_mvp.py, demo_stage5.py
+app/
+  streamlit_app.py        # cele 5 ecrane
+  data.py                 # roluri, vocabular, tari, joburi noi
+eval/
+  evaluate.py             # evaluarea offline
+  recombee_candidates.json# raspunsurile Recombee salvate
+data/                     # vocabularul, IDF, subsetul, setul de test, datele sintetice
+tests/                    # teste pentru filtru, recomandare, scor, cold start, alfa, GDPR
+```
+
+## 12. Limite si pasi urmatori
+
+**Limite:**
+
+- Datele sunt din 2023, iar competentele sunt extrase automat din text de autorul setului.
+- Nu avem utilizatori reali; interactiunile din Recombee sunt sintetice.
+- In catalog raman ~300 de joburi cu acelasi titlu si aceeasi companie in aceeasi tara, care
+  difera doar prin oras.
+- Planul gratuit Recombee limiteaza catalogul la 18.000 de joburi.
+
+**Pasi urmatori:**
+
+- Pentru utilizatorii noi, candidati si din scorul local, nu doar de la Recombee (evaluarea
+  arata ca jobul cautat e printre cei 200 de candidati Recombee doar in 35% din cazuri).
+- Apelarea lui `complete_profile` din ecranul de profil (acum ecranul cere minim 3 competente).
+- O evaluare cu utilizatori reali, care sa masoare si efectul lui alfa in timp.
+
+## 13. Surse
+
+- Setul de date: Luke Barousse, `data_jobs`, <https://huggingface.co/datasets/lukebarousse/data_jobs>
+- Recombee: documentatia API si ReQL, <https://docs.recombee.com>
+- Streamlit: <https://streamlit.io>
