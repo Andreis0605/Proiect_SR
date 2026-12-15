@@ -198,3 +198,12 @@ class JobMatchRecombee:
         if result.failed > 10:
             log.error("... si inca %d erori.", result.failed - 10)
         return result
+
+
+if __name__ == "__main__":
+    # python3 -m recombee.recombee_client  -> arata consumul local pe luna curenta
+    counter = UsageCounter()
+    used = counter.current()
+    print(f"Luna {counter._month()}: {used['requests']} cereri in {used['http_calls']} apeluri HTTP "
+          f"({used['requests'] / counter.limit:.1%} din {counter.limit}).")
+    print("Numaratoarea e locala si prudenta; cifra oficiala e in Recombee Admin UI.")
