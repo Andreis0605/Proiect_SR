@@ -9,3 +9,5 @@ data/*.parquet
 !data/skills_vocab.csv
 !data/subset_recombee.parquet
 !data/test_set.parquet
+!data/personas.parquet
+!data/synthetic_interactions.parquet
