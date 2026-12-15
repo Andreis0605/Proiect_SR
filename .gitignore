@@ -11,3 +11,4 @@ data/*.parquet
 !data/test_set.parquet
 !data/personas.parquet
 !data/synthetic_interactions.parquet
+.jobmatch_users.json

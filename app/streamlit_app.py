@@ -29,8 +29,12 @@ from app.data import ROLES, SCHEDULES, countries, newest_jobs, skills_vocab, to_
 from recombee.profiles import DEMO_PROFILES  # noqa: E402
 from recombee.recombee_client import JobMatchRecombee  # noqa: E402
 from recombee.recommender import (  # noqa: E402
+    NOVELTY_WEIGHT,
     RankedJob,
     Recommendations,
+    alpha_for,
+    count_interactions,
+    delete_user_data,
     get_scorer,
     log_interaction,
     popular_jobs,
@@ -39,6 +43,7 @@ from recombee.recommender import (  # noqa: E402
     search_jobs,
     similar_jobs,
 )
+from recombee.user_store import UserStore  # noqa: E402
 
 st.set_page_config(page_title="JobMatch", layout="wide")
 
@@ -62,6 +67,11 @@ def scorer():
     return get_scorer()
 
 
+@st.cache_resource
+def store() -> UserStore:
+    return UserStore()
+
+
 @st.cache_data(ttl=3600, show_spinner="Citesc catalogul din Recombee...")
 def catalog() -> list[dict[str, Any]]:
     return client().list_all(ListItems, return_properties=True)
@@ -76,7 +86,7 @@ def new_id(prefix: str) -> str:
 
 def init_state() -> None:
     defaults = {
-        "page": "Profil", "nav_to": None, "account": NEW_USER,
+        "page": "Profil", "nav_to": None, "account": NEW_USER, "account_to": None, "flash": None,
         "user_id": new_id("user"), "profile": None,
         "recs": None, "recs_dirty": True, "n_interactions": 0,
         "job": None, "viewed": set(), "similar": {}, "search": None,
@@ -96,13 +106,33 @@ def close_job() -> None:
     ss.job = None
 
 
+def account_options() -> list[str]:
+    """Utilizator nou, conturile demo si utilizatorii din evidenta locala."""
+    stored = [u for u in store().user_ids() if u not in DEMO_PROFILES]
+    return [NEW_USER, *DEMO_PROFILES, *stored]
+
+
+def load_account(user_id: str) -> None:
+    """Profilul si n vin din evidenta locala; daca utilizatorul nu e acolo (ex. un cont
+    demo folosit inainte de Etapa 5), n se numara din Recombee si se salveaza."""
+    users = store()
+    entry = users.get(user_id)
+    ss.user_id = user_id
+    ss.profile = users.profile(user_id) or (dict(DEMO_PROFILES[user_id]) if user_id in DEMO_PROFILES else None)
+    if entry is None:
+        n = count_interactions(client(), user_id)
+        users.set_interactions(user_id, n)
+        if ss.profile:
+            users.save_profile(user_id, ss.profile)
+    ss.n_interactions = users.n_interactions(user_id)
+
+
 def change_account() -> None:
     if ss.account == NEW_USER:
-        ss.user_id, ss.profile = new_id("user"), None
+        ss.user_id, ss.profile, ss.n_interactions = new_id("user"), None, 0
     else:
-        ss.user_id, ss.profile = ss.account, dict(DEMO_PROFILES[ss.account])
+        load_account(ss.account)
     ss.recs, ss.recs_dirty, ss.search, ss.job, ss.similar = None, True, None, None, {}
-    ss.n_interactions = 0
 
 
 def is_profile_user(user_id: str) -> bool:
@@ -160,7 +190,7 @@ def interact(user_id: str, item_id: str, action: str, recomm_id: str | None) -> 
         st.error(f"Interactiunea nu a fost trimisa: {exc}")
         return False
     if is_profile_user(user_id):
-        ss.n_interactions += 1
+        ss.n_interactions = store().add_interaction(user_id)   # n creste -> alfa scade
         ss.recs_dirty = True          # la intoarcere, "Pentru tine" se recalculeaza
     return True
 
@@ -195,6 +225,7 @@ def page_profile() -> None:
         submitted = st.form_submit_button("Vezi joburi", type="primary")
 
     if not submitted:
+        delete_section()
         return
     if len(skills) < 3:
         st.error("Alege cel putin 3 competente.")
@@ -204,9 +235,33 @@ def page_profile() -> None:
         "schedule": schedule, "min_salary": float(min_salary),
     }
     save_profile(client(), ss.user_id, ss.profile, is_synthetic=ss.user_id.startswith("demo-"))
+    store().save_profile(ss.user_id, ss.profile)
+    ss.account_to = ss.user_id        # utilizatorul nou apare de acum in lista de conturi
     ss.recs_dirty = True
     go("Pentru tine")
     st.rerun()
+
+
+def delete_section() -> None:
+    """Stergerea profilului (GDPR)."""
+    if not ss.profile:
+        return
+    with st.expander("Sterge profilul meu"):
+        st.write(
+            "Se sterg profilul si toate interactiunile tale din Recombee, plus datele pastrate "
+            "local (profilul si numarul de interactiuni). CV-ul nu e salvat niciodata."
+        )
+        confirm = st.checkbox(f"Confirm stergerea contului `{ss.user_id}`", key=f"confirm-del-{ss.user_id}")
+        if st.button("Sterge definitiv", type="primary", disabled=not confirm):
+            deleted_id = ss.user_id
+            result = delete_user_data(client(), deleted_id, store())
+            ss.flash = (f"Contul `{deleted_id}` a fost sters (Recombee: "
+                        f"{'da' if result['recombee'] else 'nu exista'}, local: "
+                        f"{'da' if result['local'] else 'nu exista'}).")
+            ss.account_to = NEW_USER
+            ss.user_id, ss.profile, ss.n_interactions = new_id("user"), None, 0
+            ss.recs, ss.recs_dirty, ss.search, ss.job, ss.similar = None, True, None, None, {}
+            st.rerun()
 
 
 # --------------------------------------------------------------------------- #
@@ -224,21 +279,77 @@ def page_for_you() -> None:
     if ss.recs is None or ss.recs_dirty:
         score_fn, name = scorer()
         with st.spinner("Caut joburi potrivite..."):
-            ss.recs = recommend(client(), ss.user_id, ss.profile, score_fn=score_fn, scorer_name=name)
+            ss.recs = recommend(client(), ss.user_id, ss.profile, score_fn=score_fn, scorer_name=name,
+                                n_interactions=ss.n_interactions)
         ss.recs_dirty = False
 
     recs: Recommendations = ss.recs
-    st.caption(f"Top {len(recs.jobs)} din {recs.n_candidates} candidati Recombee, "
-               f"reordonati dupa potrivire ({recs.scorer}).")
+    st.caption(f"Cele {len(recs.jobs)} joburi sunt alese din {recs.n_candidates} candidati Recombee dupa "
+               f"scorul final = {recs.alpha:.2f} x potrivirea cu profilul + {1 - recs.alpha:.2f} x Recombee "
+               f"(alfa pentru n = {recs.n_interactions} interactiuni) + un mic bonus pentru joburile noi, "
+               f"apoi afisate dupa procentul de potrivire. Scor local: {recs.scorer}.")
     if not recs.jobs:
         st.warning("Niciun job nu trece filtrele tale. Incearca sa accepti remote sau sa scazi salariul minim.")
-    for pos, job in enumerate(recs.jobs, 1):
+    # alegerea celor 10 ramane dupa scorul final (alfa); afisarea, dupa potrivirea vizibila
+    shown = sorted(recs.jobs, key=lambda job: (-(job.score or 0.0), -(job.final or 0.0)))
+    for pos, job in enumerate(shown, 1):
         job_card(job, recs.recomm_id, ss.user_id, key=f"fy-{pos}-{job.item_id}")
 
 
 # --------------------------------------------------------------------------- #
 # Ecranul 3: Pagina unui job
 # --------------------------------------------------------------------------- #
+def score_breakdown(job: RankedJob, local: dict) -> None:
+    """'Cum s-a calculat potrivirea': componentele lui S_local (din parts, de la Matei)
+    si, daca jobul vine din "Pentru tine", scorul final cu alfa."""
+    parts = local.get("parts")
+    with st.expander(f"Cum s-a calculat potrivirea de {float(local['score']):.0%}"):
+        if not parts:   # scorul provizoriu (Jaccard) nu are componente
+            st.write("Potrivirea e scorul provizoriu: Jaccard intre competentele tale si ale jobului.")
+            return
+        try:
+            from scoring.scoring import W_ATTR, W_SKILL, W_TITLE
+        except ImportError:
+            W_SKILL, W_TITLE, W_ATTR = 0.65, 0.25, 0.10
+
+        rows = [
+            ("Competente (S_skill)", parts["skill"], W_SKILL),
+            ("Rol / titlu (S_titlu)", parts["title"], W_TITLE),
+            ("Tara, program, salariu (S_atribute)", parts["attributes"], W_ATTR),
+        ]
+        table = ["| Componenta | Valoare | Pondere | Contributie |", "|---|---:|---:|---:|"]
+        table += [f"| {name} | {value:.0%} | {weight:.2f} | {weight * value:.3f} |" for name, value, weight in rows]
+        table.append(f"| **Potrivire** | | | **{float(local['score']):.3f}** |")
+        st.markdown("\n".join(table))
+
+        if local.get("no_skills"):
+            st.caption("Jobul nu are competente listate, asa ca se potriveste doar dupa titlu si atribute "
+                       f"(maxim {W_TITLE + W_ATTR:.0%}).")
+        else:
+            st.caption(
+                f"S_skill = media armonica (F1) intre acoperire {parts['coverage']:.0%} (cat din ce cere jobul ai) "
+                f"si relevanta {parts['relevance']:.0%} (cat din ce stii foloseste jobul), ambele ponderate "
+                f"cu IDF: competentele rare conteaza mai mult. Pentru comparatie, Jaccard simplu: "
+                f"{parts['jaccard']:.0%}."
+            )
+        st.caption("S_titlu = 1 daca rolul jobului e exact cel dorit, altfel cel mult 0.8 dupa cuvintele comune. "
+                   "S_atribute = media a 3 verificari (tara/remote, program, salariu; 0.5 daca jobul nu are "
+                   "salariu sau program).")
+
+        # scorul final exista doar pentru joburile din "Pentru tine"
+        recs: Recommendations | None = ss.recs
+        if job.final is not None and recs is not None and any(j.item_id == job.item_id for j in recs.jobs):
+            a = recs.alpha
+            st.markdown(
+                f"**Scor final in \"Pentru tine\"** (dupa el au fost alese cele 10 joburi): "
+                f"{a:.2f} x {float(local['score']):.2f} (potrivire) + {1 - a:.2f} x {job.s_recombee:.2f} "
+                f"(Recombee, locul {job.recombee_rank} din {recs.n_candidates}) + {NOVELTY_WEIGHT:.2f} x "
+                f"{job.novelty:.2f} (noutate) = **{job.final:.3f}**"
+            )
+            st.caption(f"alfa = 1 / (1 + n / 10) = {a:.2f} pentru n = {recs.n_interactions} interactiuni.")
+
+
+
 def page_job() -> None:
     info = ss.job
     job: RankedJob = info["job"]
@@ -265,10 +376,10 @@ def page_job() -> None:
 
     st.subheader("Competente cerute")
     job_skills = list(v.get("skills") or [])
+    local = (job.local or scorer()[0](profile, v)) if profile else None
     if not job_skills:
         st.write("Jobul nu are competente listate.")
-    elif profile:
-        local = job.local or scorer()[0](profile, v)
+    elif local is not None:
         missing = list(local.get("missing") or [])
         chips = [f":red[**{esc(s)}**]" if s in missing else f":green[{esc(s)}]" for s in sorted(job_skills)]
         st.markdown(" - ".join(chips))
@@ -279,6 +390,9 @@ def page_job() -> None:
             st.success("Ai toate competentele cerute.")
     else:
         st.markdown(" - ".join(esc(s) for s in sorted(job_skills)))
+
+    if local is not None:
+        score_breakdown(job, local)
 
     cols = st.columns(4)
     actions = [("Salveaza", "bookmark"), ("Aplica", "apply"), ("Imi place", "like"), ("Nu imi place", "dislike")]
@@ -374,15 +488,21 @@ def page_anonymous() -> None:
 # Main
 # --------------------------------------------------------------------------- #
 def sidebar() -> None:
+    # schimbarile programatice ale widget-urilor se fac inainte sa fie desenate
     if ss.nav_to:
         ss.page, ss.nav_to = ss.nav_to, None
+    if ss.account_to:
+        ss.account, ss.account_to = ss.account_to, None
+    options = account_options()
+    if ss.account not in options:
+        ss.account = NEW_USER
     with st.sidebar:
         st.title("JobMatch")
         st.radio("Navigare", PAGES, key="page", on_change=close_job)
         st.divider()
-        st.selectbox("Cont", [NEW_USER, *DEMO_PROFILES], key="account", on_change=change_account)
+        st.selectbox("Cont", options, key="account", on_change=change_account)
         st.caption(f"ID utilizator: `{ss.user_id}`")
-        st.caption(f"Interactiuni in sesiune: {ss.n_interactions}")
+        st.caption(f"Interactiuni: n = {ss.n_interactions}, alfa = {alpha_for(ss.n_interactions):.2f}")
         st.caption(f"ID anonim: `{ss.anon_id}` ({ss.anon_views} vizualizari)")
         used = client().usage.current()
         st.caption(f"Cereri Recombee luna aceasta: {used['requests']:,} / {client().usage.limit:,}")
@@ -390,6 +510,9 @@ def sidebar() -> None:
 
 def main() -> None:
     init_state()
+    if ss.flash:
+        st.success(ss.flash)
+        ss.flash = None
     try:
         sidebar()
         if ss.job:

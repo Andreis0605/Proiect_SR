@@ -59,9 +59,9 @@ def check(recs: Recommendations, profile: dict) -> list[str]:
     expected = min(TOP_K, recs.n_candidates)
     if len(recs.jobs) != expected:
         problems.append(f"top are {len(recs.jobs)} joburi, asteptat {expected}")
-    scores = [job.score for job in recs.jobs]
+    scores = [job.final for job in recs.jobs]
     if scores != sorted(scores, reverse=True):
-        problems.append("top-ul nu e ordonat dupa scorul local")
+        problems.append("top-ul nu e ordonat dupa scorul final")
     for job in recs.jobs:
         if not isinstance(job.local.get("missing"), list):
             problems.append(f"{job.item_id} nu are lista de competente lipsa")

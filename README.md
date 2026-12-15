@@ -21,6 +21,8 @@ recombee/            # partea Andrei: Recombee (schema, client, incarcare)
   recommender.py     # MVP: profil -> 200 candidati Recombee -> reordonare -> top 10; interactiuni
   fallback_scoring.py# scor local provizoriu (Jaccard) pana vine score_local de la Matei
   demo_mvp.py        # demo + verificare Etapa 3 pe Ana si Mihai
+  user_store.py      # evidenta locala: profil + numarul de interactiuni (Etapa 5)
+  demo_stage5.py     # verificare Etapa 5: alfa, scor final, GDPR
 app/                 # aplicatia demo (Streamlit)
   streamlit_app.py   # cele 5 ecrane: profil, pentru tine, job, cautare, anonim
   data.py            # roluri, vocabular de competente, tari, joburi noi
@@ -28,6 +30,7 @@ tests/
   test_reql.py       # teste locale pentru filtru (fara Recombee)
   test_recommender.py# teste locale pentru reordonare, scor provizoriu, interactiuni
   test_app_data.py   # teste locale pentru datele aplicatiei si listele Recombee
+  test_stage5.py     # teste locale pentru alfa, scorul final, evidenta locala, GDPR
 requirements.txt
 .env.example         # model pentru .env (DB id, token, regiune)
 ```
@@ -116,20 +119,22 @@ Ana si Mihai (Recombee si Python selecteaza exact aceleasi joburi).
 
 #### Ce lipseste din Etapa 2 (de facut cand vin datele / informatiile)
 
-- [ ] **Catalogul curatat nu e incarcat.** `subset_recombee.parquet` de la Matei nu exista
-  inca; in Recombee e subsetul brut. Cand vine: `python3 -m recombee.clear_data`, apoi
-  `python3 -m recombee.load_catalog --parquet data/subset_recombee.parquet`, apoi din nou
-  `python3 -m recombee.test_filters`.
+- [x] **Catalogul curatat e incarcat** (rezolvat in Etapa 5): in Recombee e
+  `subset_recombee.parquet` de la Matei (18.000 de joburi, dintre care 2.747 in Romania si
+  1.499 in Germania), plus persona si interactiunile sintetice.
+  De rerulat pe el: `python3 -m recombee.test_filters`.
 - [ ] **Profilurile Ana si Mihai sunt provizorii.** Valorile din `recombee/profiles.py` nu
   sunt luate din slide-ul de cazuri concrete; trebuie aliniate si testul rerulat.
-- [ ] **Salariile aberante nu sunt excluse din filtru.** Planul cere ca valorile din afara
-  percentilelor 1-99 sa nu fie folosite la filtrare. Subsetul brut nu le marcheaza; in
-  contractul de mai jos, Matei le pune pe NaN, si atunci filtrul le trateaza ca "fara salariu".
-- [ ] **Consumul e urmarit doar local.** Contorul din `.recombee_usage.json` e prudent, dar
-  nu a fost comparat cu cifra oficiala din Recombee Admin UI.
-- [ ] **Top 10 nu e inca relevant.** Fara interactiuni, Recombee alege aproape la intamplare
-  printre joburile care trec filtrul; s-a verificat doar ca filtrul si boosterul sunt
-  respectate. Reordonarea dupa scorul local vine in Etapa 3.
+- [x] **Salariile aberante sunt excluse din filtru** (rezolvat de Matei): valorile din afara
+  percentilelor 1-99 sunt marcate (`salary_outlier`) si au `salary_year` = NaN, deci filtrul
+  le trateaza ca "fara salariu".
+- [ ] **Consumul e urmarit doar local, pe fiecare calculator.** Contorul din
+  `.recombee_usage.json` nu include cererile facute de Matei (incarcarea a 18.000 de joburi,
+  300 de persona si 4.274 de interactiuni sintetice = 22.574 de cereri, plus evaluarea),
+  desi limita de 100.000 e pe baza de date.
+  Cifra reala trebuie verificata in Recombee Admin UI.
+- [x] **Top 10 relevant** (rezolvat in Etapele 3 si 5): reordonare dupa scorul local, apoi
+  combinare cu alfa; Recombee are acum si interactiunile sintetice.
 
 #### Contractul pentru `subset_recombee.parquet` (pentru Matei)
 
@@ -186,17 +191,15 @@ ordonate alfabetic.
 
 #### Ce lipseste din Etapa 3
 
-- [ ] **`score_local`-ul real nu e gata.** Se foloseste scorul provizoriu (Jaccard).
-  Acesta nu tine cont de titlu, asa ca dupa interactiuni in top-ul Anei au ramas doar 2
-  joburi "Data Analyst" din 10. `S_titlu` din scorul lui Matei ar trebui sa corecteze asta.
-- [ ] **Competentele lipsa nu sunt ordonate dupa IDF.** Sunt ordonate alfabetic pana vine
-  `idf.json` / `score_local` de la Matei.
+- [x] **`score_local`-ul real e folosit** (rezolvat de Matei): `scoring/scoring.py` exista,
+  iar `get_scorer` il alege automat in locul scorului provizoriu. Include `S_titlu`.
+- [x] **Competentele lipsa sunt ordonate dupa IDF** (in `score_local` al lui Matei).
 - [ ] **De verificat in documentatia Recombee:** de ce joburile cu care s-a interactionat
   dispar din recomandari. Pentru dislike si apply e comportamentul dorit; pentru
   bookmark si view trebuie decis daca vrem sa ramana in lista.
-- [ ] **Duplicate in datele brute:** "Senior Data Analyst | Siemens Energy | Romania" apare
-  de doua ori (ID-uri diferite). Deduplicarea lui Matei ar trebui sa le elimine; daca
-  difera doar orasul sau data, trebuie decis cum se trateaza.
+- [ ] **Duplicate partiale in catalog:** Matei elimina duplicatele dupa titlu, companie si
+  locatie. In subset raman insa 300 de joburi cu acelasi titlu si aceeasi companie in aceeasi
+  tara, diferind doar orasul (ex. acelasi post in doua orase). De decis daca le pastram.
 - [ ] **Profilurile Ana si Mihai sunt tot provizorii** (vezi Etapa 2).
 
 #### Contractul pentru `score_local` (pentru Matei)
@@ -248,19 +251,60 @@ pagina jobului -> interactiune -> recomandari actualizate.
 
 - [ ] **Cautarea si vizitatorul anonim** nu au fost confirmate separat; s-a verificat drumul
   principal. De parcurs: o cautare ("spark", "power bi") si 2 joburi deschise ca anonim.
-- [ ] **Vocabularul de competente nu e cel al lui Matei.** Autocompletarea foloseste
-  competentele din catalogul Recombee (brut, fara sinonime). Cand vine
-  `data/skills_vocab.csv`, e preluat automat.
-- [ ] **Scorul afisat e cel provizoriu** (Jaccard), pana vine `score_local` (vezi Etapa 3).
-- [ ] **Profilul unui utilizator nou traieste doar in sesiune.** In Recombee ramane salvat,
-  dar la reincarcarea paginii aplicatia creeaza alt utilizator. Pentru demo se folosesc
-  conturile `demo-ana` / `demo-mihai`. Evidenta locala a utilizatorilor (necesara si pentru
-  `n` din Etapa 5 si pentru stergerea GDPR) vine in Etapa 5.
+- [x] **Vocabularul de competente e cel al lui Matei:** `data/skills_vocab.csv` exista si
+  e preluat automat (coloana `skill`).
+- [x] **Scorul afisat e `score_local` al lui Matei** (vezi Etapa 3).
+- [x] **Profilul unui utilizator nou ramane salvat** (rezolvat in Etapa 5): evidenta locala
+  (`.jobmatch_users.json`) il pastreaza, iar contul apare in lista din bara laterala.
 - [ ] **"Joburi similare" la anonim** folosesc `RecommendItemsToUser` pe istoricul
   vizitatorului (toate joburile vazute), nu `RecommendItemsToItem` pe ultimul job; pe pagina
   unui job se foloseste `RecommendItemsToItem`.
 - [ ] **Joburile cu care s-a interactionat dispar din recomandari** (vezi Etapa 3): ramane
   de decis daca bookmark / view trebuie sa le pastreze in lista.
+
+### Etapa 5 (Andrei) - Versiunea finala cu alfa: in lucru
+
+**Scorul final** (`recombee/recommender.py`, functia `recommend`):
+
+```
+scor  = alfa * S_local + (1 - alfa) * S_recombee + 0.05 * noutate
+alfa  = 1 / (1 + n / 10)        n = numarul de interactiuni ale utilizatorului
+```
+
+| n | alfa | Ce conteaza |
+|---:|---:|---|
+| 0 | 1.00 | doar profilul (cold start) |
+| 10 | 0.50 | jumatate profil, jumatate Recombee |
+| 30 | 0.25 | mai ales Recombee, care a invatat din interactiuni |
+
+- **`S_recombee`:** Recombee nu intoarce scoruri, doar ordinea. Folosim pozitia normalizata
+  min-max pe cei 200 de candidati (primul = 1, ultimul = 0). E aceeasi formula ca in
+  evaluarea lui Matei (`eval/evaluate.py`, metoda "hybrid").
+- **Boostul de noutate:** cel mult +0.05; 1 pentru cel mai nou job dintre candidati, scade
+  liniar la 0 in 30 de zile. Referinta e cel mai nou candidat, nu data de azi, pentru ca
+  datele sunt din 2023 (fata de azi toate ar fi "vechi").
+- **Evidenta lui `n`:** `recombee/user_store.py` tine local, in `.jobmatch_users.json`
+  (nu e in git), profilul si `n` pentru fiecare utilizator. Fiecare interactiune din
+  aplicatie creste `n`. Pentru un utilizator care nu e inca in evidenta (ex. o persona
+  sintetica), `n` se numara o data din Recombee (vizualizari + salvari + aplicari + ratinguri).
+- **Stergerea profilului (GDPR):** in aplicatie, pe pagina Profil, "Sterge profilul meu".
+  Sterge utilizatorul si interactiunile lui din Recombee (`DeleteUser`) si intrarea din
+  evidenta locala. CV-ul nu e salvat niciodata; din profil se pastreaza doar rolul,
+  competentele, tara, remote, programul si salariul minim (orice alt camp e ignorat).
+- **Pentru Matei:** `get_recombee_scores(user_id, profile)` intoarce
+  `{item_id: S_recombee}` pentru cei 200 de candidati (o cerere Recombee).
+- In aplicatie, "Pentru tine" alege cele 10 joburi dupa scorul final, apoi le afiseaza
+  ordonate dupa "Potrivire" (`S_local`, procentul vizibil).
+- Pe pagina jobului, "Cum s-a calculat potrivirea" arata componentele lui `S_local`
+  (competente, titlu, atribute, cu ponderi si contributii; acoperire si relevanta pentru
+  competente) si, pentru joburile din "Pentru tine", calculul scorului final cu alfa.
+  Bara laterala arata `n` si `alfa`.
+
+**Verificare:**
+- `python3 -m pytest` (teste noi in `tests/test_stage5.py`: alfa, formula, noutate,
+  evidenta locala, stergere);
+- `python3 -m recombee.demo_stage5`: alfa pentru n = 0 / 10 / 30, top-ul Anei pentru fiecare
+  pe aceiasi candidati, `get_recombee_scores` si stergerea unui utilizator temporar (~15 cereri).
 
 ### Ce trebuie stiut pentru etapele urmatoare
 
@@ -285,6 +329,7 @@ python3 -m recombee.test_filters                   # testeaza filtrul pe Ana si 
 python3 -m recombee.demo_mvp                       # top 10 reordonat pentru Ana si Mihai (Etapa 3)
 python3 -m recombee.demo_mvp --profile demo-ana --interact  # + interactiuni
 python3 -m streamlit run app/streamlit_app.py      # aplicatia demo (Etapa 4)
+python3 -m recombee.demo_stage5                    # verificare alfa + GDPR (Etapa 5)
 python3 -m recombee.recombee_client                # consumul de cereri luna aceasta
 python3 -m pytest                                  # teste locale
 ```
