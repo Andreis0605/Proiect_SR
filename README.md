@@ -18,8 +18,12 @@ recombee/            # partea Andrei: Recombee (schema, client, incarcare)
   reql.py            # filtrul si boosterul ReQL + varianta lor in Python
   profiles.py        # profilurile demo (Ana, Mihai)
   test_filters.py    # verifica filtrul pe Ana si Mihai direct in Recombee
+  recommender.py     # MVP: profil -> 200 candidati Recombee -> reordonare -> top 10; interactiuni
+  fallback_scoring.py# scor local provizoriu (Jaccard) pana vine score_local de la Matei
+  demo_mvp.py        # demo + verificare Etapa 3 pe Ana si Mihai
 tests/
   test_reql.py       # teste locale pentru filtru (fara Recombee)
+  test_recommender.py# teste locale pentru reordonare, scor provizoriu, interactiuni
 requirements.txt
 .env.example         # model pentru .env (DB id, token, regiune)
 ```
@@ -137,6 +141,78 @@ fiecare proprietate din schema:
 | `salary_year` | float, NaN daca lipseste sau e in afara percentilelor 1-99 |
 | `posted_at` | datetime UTC (sau unix in secunde) |
 
+### Etapa 3 (Andrei) - MVP: Recombee alege, noi reordonam: gata partial (vezi "Ce lipseste")
+
+Flux (`recombee/recommender.py`):
+
+1. `save_profile` salveaza profilul cu `SetUserValues`.
+2. `recommend` cere 200 de candidati cu
+   `RecommendItemsToUser(user, 200, filter, booster, return_properties=True)`,
+   calculeaza `score_local(profil, job)` pentru fiecare si pastreaza primii 10.
+   La scor egal ramane ordinea Recombee (deci si efectul boosterului).
+3. `log_interaction` trimite actiunile din aplicatie, cu `recommId`-ul recomandarii:
+
+   | Actiune | Apel Recombee |
+   |---|---|
+   | `view` (deschide detaliile) | `AddDetailView` |
+   | `bookmark` (salveaza) | `AddBookmark` |
+   | `apply` (aplica) | `AddPurchase` |
+   | `like` / `dislike` | `AddRating` (+1 / -1) |
+
+**Scorul local:** daca exista `scoring/scoring.py` (Matei), se foloseste automat. Pana
+atunci se foloseste `recombee/fallback_scoring.py`: Jaccard simplu, competentele lipsa
+ordonate alfabetic.
+
+**Verificare:**
+- `python3 -m pytest` ruleaza testele locale;
+- `python3 -m recombee.demo_mvp` afiseaza top 10 pentru Ana si Mihai, cu "Ai X din Y" si
+  competentele lipsa, si verifica conditia "Gata cand";
+- `python3 -m recombee.demo_mvp --profile demo-ana --interact` trimite cateva interactiuni
+  si cere din nou recomandarile.
+
+**Rezultat** (`demo_mvp`, cu scorul provizoriu):
+
+- Ana si Mihai primesc cate 10 joburi reordonate, fiecare cu "Ai X din Y" si competentele
+  lipsa; toate trec filtrul. Verificarea "Gata cand" da OK pentru amandoi.
+- Reordonarea conteaza: 8 din 10 (Ana) si 9 din 10 (Mihai) joburi din top nu erau in
+  primele 10 ale Recombee (ex. primul job al Anei era pe locul 46 la Recombee).
+- Dupa 6 interactiuni ale Anei (view, bookmark, apply, like, dislike), toate trimise cu
+  `recommId`, top-ul s-a schimbat: 6 joburi au iesit, 6 au intrat. Joburile cu care a
+  interactionat nu mai apar, iar alte joburi au urcat in lista Recombee (ex. de pe 65 pe 4).
+
+#### Ce lipseste din Etapa 3
+
+- [ ] **`score_local`-ul real nu e gata.** Se foloseste scorul provizoriu (Jaccard).
+  Acesta nu tine cont de titlu, asa ca dupa interactiuni in top-ul Anei au ramas doar 2
+  joburi "Data Analyst" din 10. `S_titlu` din scorul lui Matei ar trebui sa corecteze asta.
+- [ ] **Competentele lipsa nu sunt ordonate dupa IDF.** Sunt ordonate alfabetic pana vine
+  `idf.json` / `score_local` de la Matei.
+- [ ] **De verificat in documentatia Recombee:** de ce joburile cu care s-a interactionat
+  dispar din recomandari. Pentru dislike si apply e comportamentul dorit; pentru
+  bookmark si view trebuie decis daca vrem sa ramana in lista.
+- [ ] **Duplicate in datele brute:** "Senior Data Analyst | Siemens Energy | Romania" apare
+  de doua ori (ID-uri diferite). Deduplicarea lui Matei ar trebui sa le elimine; daca
+  difera doar orasul sau data, trebuie decis cum se trateaza.
+- [ ] **Profilurile Ana si Mihai sunt tot provizorii** (vezi Etapa 2).
+
+#### Contractul pentru `score_local` (pentru Matei)
+
+`scoring/scoring.py` trebuie sa expuna `score_local(profil: dict, job: dict) -> dict`:
+
+- `profil`: `target_role`, `skills`, `country`, `accepts_remote`, `schedule`, `min_salary`;
+- `job`: proprietatile itemului asa cum vin din Recombee (`title`, `title_short`, `skills`, ...);
+- rezultat:
+
+  | Cheie | Tip | Ce e |
+  |---|---|---|
+  | `score` | float in [0, 1] | `S_local` |
+  | `matched` | int | competente comune ("Ai X ...") |
+  | `total` | int | competente cerute de job ("... din Y") |
+  | `missing` | list[str] | competente lipsa, ordonate dupa IDF |
+  | `no_skills` | bool | jobul nu are competente (potrivit doar dupa titlu) |
+
+Daca `scoring/` e un folder, trebuie sa aiba si `__init__.py`.
+
 ### Ce trebuie stiut pentru etapele urmatoare
 
 - **ID-ul joburilor** (important pentru Matei): `make_job_id` din `recombee/load_sample.py`
@@ -157,6 +233,8 @@ python3 -m recombee.load_sample --n 300            # incarca esantionul si il ve
 python3 -m recombee.clear_data                     # goleste baza, pastreaza schema
 python3 -m recombee.load_catalog --raw 2000        # incarca subsetul brut (Etapa 2)
 python3 -m recombee.test_filters                   # testeaza filtrul pe Ana si Mihai
+python3 -m recombee.demo_mvp                       # top 10 reordonat pentru Ana si Mihai (Etapa 3)
+python3 -m recombee.demo_mvp --profile demo-ana --interact  # + interactiuni
 python3 -m recombee.recombee_client                # consumul de cereri luna aceasta
 python3 -m pytest                                  # teste locale
 ```
