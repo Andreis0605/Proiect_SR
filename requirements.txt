@@ -1,0 +1,5 @@
+recombee-api-client>=4.1
+pandas>=2.0
+datasets>=2.14
+python-dotenv>=1.0
+requests>=2.31

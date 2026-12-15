@@ -1,0 +1,8 @@
+.env
+.recombee_usage.json
+__pycache__/
+*.pyc
+.venv/
+venv/
+data/*.csv
+data/*.parquet
