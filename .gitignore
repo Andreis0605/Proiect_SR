@@ -7,3 +7,5 @@ venv/
 data/*.csv
 data/*.parquet
 !data/skills_vocab.csv
+!data/subset_recombee.parquet
+!data/test_set.parquet
