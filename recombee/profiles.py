@@ -1,6 +1,4 @@
-"""Profilurile din scenariile demo (slide-ul cu cazuri concrete).
-
-ATENTIE: valorile sunt provizorii. Actualizeaza-le dupa slide-ul cu Ana si Mihai.
+"""
 Ana e aleasa ca sa testeze ramura "remote" si joburile fara salariu,
 Mihai ca sa testeze filtrul strict pe tara (fara remote) si salariul minim.
 """
