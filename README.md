@@ -33,6 +33,19 @@ Sistemul e **hibrid**:
 - Ponderea dintre cele doua (**alfa**) se muta de la scorul local spre Recombee pe masura ce
   utilizatorul are mai multe interactiuni.
 
+```mermaid
+flowchart LR
+    P["Profil<br/>rol, competente, tara,<br/>remote, program, salariu"] --> R["Recombee<br/>200 de candidati<br/>filtru ReQL + booster pe rol"]
+    R --> S["Scor pe fiecare candidat<br/>S_local: competente IDF, titlu, atribute<br/>S_recombee: pozitia in lista<br/>noutate"]
+    S --> C["Combinare<br/>alfa * S_local + (1 - alfa) * S_recombee<br/>+ 0.05 * noutate<br/>top 10"]
+    C --> A["Aplicatia Streamlit"]
+    A --> I["Interactiuni<br/>vizualizare, salvare,<br/>aplicare, like / dislike"]
+    I -. "Recombee invata" .-> R
+    I -. "n creste, alfa = 1 / (1 + n / 10) scade" .-> C
+```
+
+Acelasi flux, ca pseudocod:
+
 ```text
 profil (rol, competente, tara, remote, program, salariu)
    |
@@ -80,7 +93,7 @@ pentru 10 roluri, cu titlu, companie, locatie, program, salariu si competente.
 - 21.781 de anunturi aveau tara "Sudan", dar locatii ca "Dallas, TX" sau "Texas": cautarea
   autorului setului dupa "Sudan" a intors joburi din SUA. Le-am corectat in "United States".
 - Salariul lipseste la ~96% din joburi, asa ca filtrul pastreaza joburile fara salariu.
-- 117.037 de anunturi nu au competente (nu intra in catalog).
+- 95.570 de joburi (117.037 inainte de eliminarea duplicatelor) nu au competente si nu intra in catalog.
 
 ### Catalogul din Recombee (`pipeline/build_subset.py`)
 
